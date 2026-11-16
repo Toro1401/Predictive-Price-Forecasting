@@ -1,5 +1,31 @@
 # Predictive Price Forecasting
 
+## Application and upstream model
+
+This repository maintains the forecasting application: Yahoo data ingestion,
+multi-asset orchestration, EUR charts and email delivery. It is separate from
+the research fork [Toro1401/Kronos](https://github.com/Toro1401/Kronos), whose
+upstream is [shiyu-coder/Kronos](https://github.com/shiyu-coder/Kronos).
+
+The model source snapshot was compared with upstream revision
+`67b630e67f6a18c9e9be918d9b4337c960db1e9a`. All three model source files match
+after normalizing line endings and trailing whitespace. Provenance and local
+integrity hashes are recorded in [upstream-model.json](upstream-model.json).
+Model weights are separate Hugging Face assets; their revisions are not pinned
+by this source manifest.
+
+Run the lightweight integrity check without PyTorch, downloads or email:
+
+```text
+python -B scripts/verify_model_provenance.py
+```
+
+This verifies the recorded local snapshot, not current upstream freshness or
+forecast accuracy. To update the model, compare a specific upstream commit,
+review the model delta, run compatibility checks and then update the manifest.
+Do not replace this application wholesale with the research fork: its examples,
+fine-tuning tools and web UI do not include this newsletter workflow.
+
 > Automated daily market forecasts powered by [Kronos](https://github.com/shiyu-coder/Kronos), the first open-source foundation model for financial candlestick data.
 
 ---
