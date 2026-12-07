@@ -1,0 +1,22 @@
+{
+  "repository": "shiyu-coder/Kronos",
+  "reference_fork": "Toro1401/Kronos",
+  "revision": "67b630e67f6a18c9e9be918d9b4337c960db1e9a",
+  "compared_on": "2026-11-16",
+  "normalization": "CRLF to LF, strip trailing whitespace at end of file, then one LF",
+  "scope": "model source only; excludes model weights and application code",
+  "files": {
+    "model/__init__.py": {
+      "upstream_git_blob": "718d07a21b53b7eff4a6564e6dfcae8ee7e8c6b1",
+      "normalized_sha256": "7bada2fa83c8c3df045caf06a92050a3ab631964fee8ffadcad218f81c3e696e"
+    },
+    "model/kronos.py": {
+      "upstream_git_blob": "ce4494ee0b3ec8751b09d5488c93bde995e008e0",
+      "normalized_sha256": "33f31cc6a35321582a0d8117627a1e492ba44647c5902d1beeda2fb65cc367e6"
+    },
+    "model/module.py": {
+      "upstream_git_blob": "f2a05158b48a56e9235426f6583e384360d761f9",
+      "normalized_sha256": "8b0c1d535b07e667295ee2daba6e04474dfefef898d0581ba8105d3143d7f312"
+    }
+  }
+}

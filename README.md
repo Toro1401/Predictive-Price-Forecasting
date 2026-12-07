@@ -1,28 +1,50 @@
 # Predictive Price Forecasting
 
-> Automated daily market forecasts powered by [Kronos](https://github.com/shiyu-coder/Kronos), the first open-source foundation model for financial candlestick data.
+## Application and upstream model
 
----
+This repository maintains the forecasting application: Yahoo data ingestion,
+multi-asset orchestration, EUR charts and email delivery. It is separate from
+the research fork [Toro1401/Kronos](https://github.com/Toro1401/Kronos), whose
+upstream is [shiyu-coder/Kronos](https://github.com/shiyu-coder/Kronos).
+
+The model source snapshot was compared with upstream revision
+`67b630e67f6a18c9e9be918d9b4337c960db1e9a`. All three model source files match
+after normalizing line endings and trailing whitespace. Provenance and local
+integrity hashes are recorded in [upstream-model.json](upstream-model.json).
+Model weights are separate Hugging Face assets; their revisions are not pinned
+by this source manifest.
+
+Run the lightweight integrity check without PyTorch, downloads or email:
+
+```text
+python -B scripts/verify_model_provenance.py
+```
+
+This verifies the recorded local snapshot, not current upstream freshness or
+forecast accuracy. To update the model, compare a specific upstream commit,
+review the model delta, run compatibility checks and then update the manifest.
+Do not replace this application wholesale with the research fork: its examples,
+fine-tuning tools and web UI do not include this newsletter workflow.
+
+This project generates daily forecasts for selected market tickers using [Kronos](https://github.com/shiyu-coder/Kronos). The authors describe it as the first open-source foundation model for financial candlestick data.
 
 ## What This Does
 
-Every night after the U.S. market close, this system:
+The daily run starts after the U.S. market close.
 
-1. **Downloads the latest price data** for your tracked assets (via Yahoo Finance)
-2. **Runs the Kronos-base model** (102.3M parameters) to generate 20 sampled futures per asset
-3. **Calculates a forecast range** (5th-95th percentile) and the likely price path (median)
-4. **Sends you a newsletter email** with a market overview, per-asset insights, and signal table
-5. **Saves three-month EUR charts** in `forecasts/charts/` (one per asset, auto-replaced daily), while the email reports both USD and EUR
+1. Downloads the latest prices for your tracked assets from Yahoo Finance.
+2. Runs Kronos-base (102.3M parameters) to sample 20 possible price paths per asset.
+3. Reports the median path and the range from the 5th to the 95th percentile.
+4. Emails a market overview, notes on each asset, and a table of signals.
+5. Replaces each asset’s three-month EUR chart in `forecasts/charts/`. The email includes both USD and EUR.
 
-**Runs 100% in the cloud via GitHub Actions** -- no need to keep your PC on.
-
----
+GitHub Actions runs the full workflow, so your PC can be off.
 
 ## How the Model Works
 
-Kronos is **not** a trading bot. It doesn't read news, scan social media, or check order books. It's a pure **pattern-matching model** trained on 12B+ candlestick records from 45+ global exchanges.
+Kronos is a pattern-matching model trained on more than 12 billion candlestick records from over 45 exchanges. It uses historical price and volume patterns to make forecasts. It does not trade or read news, social media, or order books.
 
-Think of it like autocomplete for price charts: you show it recent candles (Open, High, Low, Close, Volume), and it predicts what comes next based on statistical patterns it learned during training. By sampling 20 separate futures and taking percentiles, you get a **range** rather than a single guess -- the width of the band is the uncertainty.
+Kronos takes recent candles (open, high, low, close, and volume) and predicts the next ones from patterns it learned during training. The project uses percentiles from 20 sampled paths to show how much the model’s forecasts vary.
 
 | What it does                    | What it does NOT do            |
 |---------------------------------|--------------------------------|
@@ -35,8 +57,6 @@ Think of it like autocomplete for price charts: you show it recent candles (Open
 > **Original repo:** [github.com/shiyu-coder/Kronos](https://github.com/shiyu-coder/Kronos)  
 > **Models:** [huggingface.co/NeoQuasar](https://huggingface.co/NeoQuasar)
 
----
-
 ## Available Models
 
 | Model        | Params  | Context (candles) | Notes                         |
@@ -45,13 +65,11 @@ Think of it like autocomplete for price charts: you show it recent candles (Open
 | Kronos-small | 24.7M   | 512               | Good balance                  |
 | **Kronos-base** | **102.3M** | **512**       | **Used in this project**      |
 
----
-
 ## Quick Start
 
 ### Prerequisites
 
-- **Python 3.12** (not 3.14 -- pandas 2.2.2 won't build on it)
+- Python 3.12. The pinned pandas 2.2.2 does not build on Python 3.14.
 - **git**
 - ~2 GB disk space (PyTorch + model weights)
 - GPU optional (RTX 5070 runs 10 tickers in ~65s; CPU takes ~10min)
@@ -95,8 +113,6 @@ python forecast_all.py --stocks         # Just stocks
 python forecast_all.py --all --email    # Run + send email newsletter
 ```
 
----
-
 ## Email Newsletter Setup (Gmail)
 
 1. Enable **2-Step Verification** on your Google account
@@ -114,25 +130,21 @@ python forecast_all.py --all --email    # Run + send email newsletter
 }
 ```
 
----
-
 ## Cloud Deployment (GitHub Actions)
 
-The forecast runs automatically every day at **23:30 Europe/Rome** via GitHub Actions -- **even when your PC is off**. The workflow uses GitHub's native timezone-aware schedule, so daylight-saving changes do not move the local run time.
+GitHub Actions runs the forecast every day at **23:30 Europe/Rome**. The local run time stays the same through daylight saving changes.
 
 ### Setup
 
 1. Push this repo to GitHub (private recommended)
 2. Go to **Settings > Secrets and variables > Actions**
-3. Add these 3 secrets:
-   - `KRONOS_EMAIL_SENDER` -- your Gmail address
-   - `KRONOS_EMAIL_PASSWORD` -- your Gmail App Password
-   - `KRONOS_EMAIL_RECIPIENT` -- recipient email address (supports multiple comma-separated emails, e.g. `user1@gmail.com, user2@gmail.com`)
+3. Add the three secrets below.
+   - `KRONOS_EMAIL_SENDER` for your Gmail address
+   - `KRONOS_EMAIL_PASSWORD` for your Gmail App Password
+   - `KRONOS_EMAIL_RECIPIENT` for the recipient address or a comma-separated list such as `user1@gmail.com, user2@gmail.com`
 4. The workflow will run daily automatically. You can also trigger it manually from the **Actions** tab.
 
 The newsletter contains an **Open Charts & Artifacts** link to the exact workflow run. After the run completes, download the named `forecasts-*` artifact to access `forecasts/charts/`. A private repository requires GitHub sign-in.
-
----
 
 ## Ticker Configuration
 
@@ -148,7 +160,7 @@ Edit `forecast_config.json` to customize which assets to track. Tickers are orga
 
 ### Available (Inactive) Categories
 
-The config includes pre-built clusters of stocks by sector that you can activate by moving them from `inactive_clusters` to the active section. See `forecast_config.json` for the full list:
+`forecast_config.json` lists inactive stocks by sector. To activate a group, move it from `inactive_clusters` to the active section.
 
 - **AI & Semiconductors** -- AMD, INTC, AVGO, QCOM, ARM, MRVL, MU, TSM, ASML, AMAT, LRCX, KLAC, SNPS, CDNS
 - **Energy** -- XOM, CVX, COP, SLB, EOG, OXY, MPC, VLO, PSX, LNG
@@ -164,8 +176,6 @@ The config includes pre-built clusters of stocks by sector that you can activate
 
 All categories in this section contain stocks only and remain inactive until explicitly moved into the top-level `tickers` object.
 
----
-
 ## Tuning Parameters
 
 | Setting     | Default | What to try                                      |
@@ -176,8 +186,6 @@ All categories in this section contain stocks only and remain inactive until exp
 | `T`         | 1.0     | Lower = tighter, more conservative paths         |
 | `top_p`     | 0.9     | Lower = less diverse sampling                    |
 | Model       | base    | `Kronos-mini` for speed, `Kronos-base` for accuracy |
-
----
 
 ## Project Structure
 
@@ -200,16 +208,12 @@ All categories in this section contain stocks only and remain inactive until exp
 └── README.md               # This file
 ```
 
----
-
 ## Important Disclaimers
 
-- **This is a research model, not financial advice.** The authors state their pipeline is "not a production-ready quantitative trading system."
-- **A forecast range is a probability, not a promise.** Treat the band as one input alongside your own analysis.
-- **Paper-trade first.** Run it daily for a few weeks and compare forecasts to actual outcomes before risking real money.
-- The model is blind to news, earnings, regulation, and all real-world events. It only knows historical price patterns.
-
----
+- The forecasts are for research and do not constitute financial advice. The authors describe the pipeline as "not a production-ready quantitative trading system."
+- The band summarizes the sampled paths. Actual prices can fall outside it, so use it alongside your own analysis.
+- If you want to test a strategy, paper-trade first and compare a few weeks of daily forecasts with actual prices.
+- The model uses historical price patterns. It does not account for news, earnings, or changes in regulation.
 
 ## Credits
 

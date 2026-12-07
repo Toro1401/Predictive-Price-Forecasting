@@ -2,6 +2,21 @@
 
 # Predictive Price Forecasting System
 
+## Maintenance boundary and verification
+
+The maintained product is the forecasting application. The research model is
+attributed to shiyu-coder/Kronos and tracked separately through
+[upstream-model.json](upstream-model.json), revision
+`67b630e67f6a18c9e9be918d9b4337c960db1e9a`.
+
+Implemented acceptance check: `python -B scripts/verify_model_provenance.py`
+checks the three normalized model source hashes against the recorded snapshot,
+without loading weights, querying market data or sending email. It does not
+establish prediction accuracy, runtime compatibility or current upstream status.
+No model source or application behavior is changed by this maintenance update.
+Weight pinning, fixture-based application tests and model-quality backtesting
+remain separate future requirements; the model manifest does not imply them.
+
 ---
 
 ## 1. Overview
