@@ -8,6 +8,10 @@ Usage:
   python forecast_all.py --crypto --stocks       # Run specific categories
   python forecast_all.py --all --email           # Run + send newsletter email
   python forecast_all.py --all --email --cloud   # Cloud mode (reads secrets from env vars)
+  python forecast_all.py --all --include-closed  # Also forecast daily assets on weekends
+
+Exit code is non-zero when no ticker could be forecast or when a requested
+email could not be built or sent, so scheduled runs show as failed.
 """
 
 import sys
@@ -16,6 +20,7 @@ import json
 import html as html_lib
 import re
 import time
+import zlib
 import datetime
 import smtplib
 import pandas as pd
@@ -37,6 +42,9 @@ from model import Kronos, KronosTokenizer, KronosPredictor
 
 CONFIG_FILE = Path(__file__).parent / "forecast_config.json"
 REPORT_TIMEZONE = ZoneInfo("Europe/Rome")
+MARKET_TIMEZONE = ZoneInfo("America/New_York")
+PLACEHOLDER_PASSWORD = "your_app_password_here"
+MOMENTUM_CANDLES = 24
 
 DEFAULT_CONFIG = {
     "email": {
@@ -58,7 +66,12 @@ DEFAULT_CONFIG = {
         "pred_len_stock": 5,
         "pred_len_commodity": 20,
         "temperature": 1.0,
-        "top_p": 0.9
+        "top_p": 0.9,
+        "batch_size": 20,
+        "seed": 42,
+        "signal_threshold_sigma": 0.25,
+        "confidence_ratio_high": 0.75,
+        "confidence_ratio_medium": 1.25
     },
     "currency": {
         "fx_ticker": "EURUSD=X",
@@ -204,16 +217,144 @@ def load_config():
 
 
 def get_email_config(config, cloud_mode=False):
-    """Get email config, using env vars in cloud mode."""
-    if cloud_mode:
-        return {
-            "sender": os.environ.get("KRONOS_EMAIL_SENDER", config["email"]["sender"]),
-            "password": os.environ.get("KRONOS_EMAIL_PASSWORD", config["email"]["password"]),
-            "recipient": os.environ.get("KRONOS_EMAIL_RECIPIENT", config["email"]["recipient"]),
-            "smtp_server": config["email"]["smtp_server"],
-            "smtp_port": config["email"]["smtp_port"]
-        }
-    return config["email"]
+    """Get email config. Non-empty KRONOS_EMAIL_* env vars override the JSON file.
+
+    Env vars are honoured locally too, so the App Password never has to be
+    written into the tracked forecast_config.json. Empty values are ignored:
+    GitHub Actions sets an unset secret to an empty string.
+    """
+    email = dict(config["email"])
+    for key, env_name in (
+        ("sender", "KRONOS_EMAIL_SENDER"),
+        ("password", "KRONOS_EMAIL_PASSWORD"),
+        ("recipient", "KRONOS_EMAIL_RECIPIENT"),
+    ):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            email[key] = value
+        elif cloud_mode:
+            print(f"  [WARN] {env_name} is not set; falling back to forecast_config.json")
+
+    if not email.get("password") or email["password"] == PLACEHOLDER_PASSWORD:
+        raise ValueError(
+            "No Gmail App Password configured. Set KRONOS_EMAIL_PASSWORD "
+            "(GitHub secret or local environment variable)."
+        )
+    return email
+
+
+def seed_for_ticker(ticker, base_seed):
+    """Seed NumPy and PyTorch per ticker so a rerun on the same data gives the same paths.
+
+    Each ticker gets its own stable seed so adding or reordering tickers does not
+    change the others. Returns None (no seeding) when base_seed is null.
+    GPU kernels may still introduce tiny run-to-run differences.
+    """
+    if base_seed is None:
+        return None
+    seed = (int(base_seed) + zlib.crc32(ticker.encode("utf-8"))) % (2**32)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    return seed
+
+
+def sample_paths(predictor, df, x_ts, y_ts, pred_len, fc, ticker=""):
+    """Sample fc['paths'] independent close-price paths.
+
+    Uses predict_batch with the same history repeated, so each batch row is one
+    independent sample. (predict's sample_count would average samples into a
+    single path, which would hide the spread we need for the bands.)
+    Falls back to one-at-a-time predict calls if a batch fails, e.g. out of memory.
+    """
+    n_paths = int(fc["paths"])
+    batch_size = max(1, int(fc.get("batch_size", n_paths)))
+    inputs = df[["open", "high", "low", "close", "volume"]]
+    kwargs = dict(pred_len=pred_len, T=fc["temperature"], top_p=fc["top_p"], sample_count=1, verbose=False)
+
+    paths = []
+    remaining = n_paths
+    while remaining > 0:
+        size = min(batch_size, remaining)
+        remaining -= size
+        try:
+            preds = predictor.predict_batch(
+                df_list=[inputs] * size,
+                x_timestamp_list=[x_ts] * size,
+                y_timestamp_list=[y_ts] * size,
+                **kwargs,
+            )
+            paths.extend(p["close"].values for p in preds)
+            continue
+        except Exception as e:
+            print(f"  [WARN] {ticker}: batch of {size} paths failed ({e}); retrying one at a time")
+        for i in range(size):
+            try:
+                pred = predictor.predict(df=inputs, x_timestamp=x_ts, y_timestamp=y_ts, **kwargs)
+                paths.append(pred["close"].values)
+            except Exception as e:
+                print(f"  [WARN] {ticker}: path failed: {e}")
+    return paths
+
+
+def classify_signal(history_close, start_price, band, pred_len, fc):
+    """Turn a forecast band into direction/confidence, scaled to the asset's own volatility.
+
+    Fixed thresholds (e.g. "range under 3% = High") mostly measure how volatile an
+    asset is: 24h of BTC, 5 days of a stock and 20 days of gold are not comparable.
+    Instead we compare against the asset's typical move over the same horizon,
+    estimated from the lookback window as stdev(log returns) * sqrt(horizon).
+
+    - Direction: the median move must exceed signal_threshold_sigma typical moves
+      (never less than 0.3%).
+    - Confidence: the model's 90% range divided by the historical 90% range
+      (2 * 1.645 typical moves). Below 1 means the model is more certain than
+      the asset's normal volatility would suggest.
+    """
+    end_median = float(band["likely_50%"].iloc[-1])
+    pct_change = (end_median - start_price) / start_price * 100
+    band_width = (float(band["high_95%"].iloc[-1]) - float(band["low_5%"].iloc[-1])) / start_price * 100
+
+    log_returns = np.log(pd.Series(history_close, dtype=float)).diff().dropna()
+    step_vol = float(log_returns.std()) if len(log_returns) > 1 else 0.0
+    if not np.isfinite(step_vol):
+        step_vol = 0.0
+    typical_move_pct = step_vol * np.sqrt(pred_len) * 100
+
+    threshold = max(0.3, float(fc.get("signal_threshold_sigma", 0.25)) * typical_move_pct)
+    if pct_change > threshold:
+        direction = "Bullish"
+    elif pct_change < -threshold:
+        direction = "Bearish"
+    else:
+        direction = "Neutral"
+
+    historical_range = 2 * 1.645 * typical_move_pct
+    range_ratio = band_width / historical_range if historical_range > 0 else float("inf")
+    if range_ratio < float(fc.get("confidence_ratio_high", 0.75)):
+        confidence = "High"
+    elif range_ratio < float(fc.get("confidence_ratio_medium", 1.25)):
+        confidence = "Medium"
+    else:
+        confidence = "Low"
+
+    return {
+        "median_end": end_median,
+        "pct_change": float(pct_change),
+        "band_width_pct": float(band_width),
+        "typical_move_pct": float(typical_move_pct),
+        "signal_threshold_pct": float(threshold),
+        "range_vs_history": float(range_ratio),
+        "direction": direction,
+        "confidence": confidence,
+    }
+
+
+def daily_markets_closed(now=None):
+    """True on Saturday/Sunday in New York, when stocks and gold futures have no new daily candle."""
+    now = now or datetime.datetime.now(MARKET_TIMEZONE)
+    return now.astimezone(MARKET_TIMEZONE).weekday() >= 5
 
 
 def get_forecast_length(config, category, mode):
@@ -404,7 +545,6 @@ def run_forecast(ticker, mode, category, predictor, config, usd_to_eur):
     """Run forecast for a single ticker. Returns (result_dict, chart_path) or (None, None) on failure."""
     fc = config["forecast"]
     LOOKBACK = fc["lookback"]
-    PATHS = fc["paths"]
     DAILY = mode == "daily"
     PRED_LEN = get_forecast_length(config, category, mode)
     INTERVAL, PERIOD, STEP = ("1d", "3y", pd.offsets.BDay(1)) if DAILY else ("1h", "3mo", pd.Timedelta(hours=1))
@@ -433,24 +573,9 @@ def run_forecast(ticker, mode, category, predictor, config, usd_to_eur):
     x_ts = df["timestamps"]
     y_ts = pd.Series([x_ts.iloc[-1] + STEP * (i + 1) for i in range(PRED_LEN)])
 
-    # 3. Sample multiple futures
-    paths = []
-    for i in range(PATHS):
-        try:
-            pred = predictor.predict(
-                df=df[["open", "high", "low", "close", "volume"]],
-                x_timestamp=x_ts,
-                y_timestamp=y_ts,
-                pred_len=PRED_LEN,
-                T=fc["temperature"],
-                top_p=fc["top_p"],
-                sample_count=1,
-                verbose=False
-            )
-            paths.append(pred["close"].values)
-        except Exception as e:
-            print(f"  [WARN] {ticker}: path {i} failed: {e}")
-            continue
+    # 3. Sample multiple futures (batched, seeded per ticker)
+    seed_for_ticker(ticker, fc.get("seed"))
+    paths = sample_paths(predictor, df, x_ts, y_ts, PRED_LEN, fc, ticker)
 
     if len(paths) < 3:
         print(f"  [SKIP] {ticker}: only {len(paths)} paths succeeded, need at least 3")
@@ -463,15 +588,17 @@ def run_forecast(ticker, mode, category, predictor, config, usd_to_eur):
         "high_95%": closes.quantile(0.95)
     })
 
-    # 4. Determine direction and confidence
-    start_price = df["close"].iloc[-1]
-    end_median = band["likely_50%"].iloc[-1]
-    pct_change = ((end_median - start_price) / start_price) * 100
-    band_width = ((band["high_95%"].iloc[-1] - band["low_5%"].iloc[-1]) / start_price) * 100
+    # 4. Determine direction and confidence relative to the asset's own volatility
+    start_price = float(df["close"].iloc[-1])
+    signal = classify_signal(df["close"], start_price, band, PRED_LEN, fc)
+    end_median = signal["median_end"]
 
-    # Recent momentum (last 24 candles)
-    recent = df["close"].tail(24)
+    # Recent momentum: change over the last MOMENTUM_CANDLES candles
+    # (hours for crypto/forex, trading days for stocks and commodities).
+    recent = df["close"].tail(MOMENTUM_CANDLES + 1)
     recent_change = ((recent.iloc[-1] - recent.iloc[0]) / recent.iloc[0]) * 100 if len(recent) >= 2 else 0
+    unit = "trading days" if DAILY else "hours"
+    last_candle = df["timestamps"].iloc[-1]
 
     result = {
         "ticker": ticker,
@@ -479,21 +606,27 @@ def run_forecast(ticker, mode, category, predictor, config, usd_to_eur):
         "mode": mode,
         "category": category,
         "pred_len": PRED_LEN,
-        "current_price": float(start_price),
+        "current_price": start_price,
         "current_price_eur": float(start_price * usd_to_eur),
-        "median_end": float(end_median),
+        "median_end": end_median,
         "median_end_eur": float(end_median * usd_to_eur),
-        "pct_change": float(pct_change),
+        "pct_change": signal["pct_change"],
         "low_5": float(band["low_5%"].iloc[-1]),
         "high_95": float(band["high_95%"].iloc[-1]),
         "low_5_eur": float(band["low_5%"].iloc[-1] * usd_to_eur),
         "high_95_eur": float(band["high_95%"].iloc[-1] * usd_to_eur),
         "usd_to_eur": float(usd_to_eur),
-        "band_width_pct": float(band_width),
+        "band_width_pct": signal["band_width_pct"],
+        "typical_move_pct": signal["typical_move_pct"],
+        "signal_threshold_pct": signal["signal_threshold_pct"],
+        "range_vs_history": signal["range_vs_history"],
         "recent_momentum_pct": float(recent_change),
-        "direction": "Bullish" if pct_change > 0.3 else ("Bearish" if pct_change < -0.3 else "Neutral"),
-        "confidence": "High" if band_width < 3 else ("Medium" if band_width < 7 else "Low"),
-        "horizon": f"{PRED_LEN} {'trading days' if DAILY else 'hours'}",
+        "momentum_window": f"{len(recent) - 1} {unit}",
+        "direction": signal["direction"],
+        "confidence": signal["confidence"],
+        "horizon": f"{PRED_LEN} {unit}",
+        "paths_used": len(paths),
+        "data_as_of": last_candle.strftime("%Y-%m-%d") if DAILY else last_candle.strftime("%Y-%m-%d %H:%M"),
     }
 
     # 5. Plot (saved locally, not sent in email)
@@ -541,29 +674,33 @@ def generate_insight(result):
     band = result["band_width_pct"]
 
     # Build a narrative sentence
-    if abs(pct) < 0.3:
-        trend = "is expected to trade sideways"
+    if result["direction"] == "Neutral":
+        trend = f"is expected to trade sideways ({pct:+.1f}%, within its {result.get('signal_threshold_pct', 0.3):.1f}% noise threshold)"
     elif pct > 0:
         trend = f"is showing upside potential of {pct:+.1f}%"
     else:
         trend = f"may pull back by {abs(pct):.1f}%"
 
     if conf == "High":
-        conf_text = "The model is fairly confident in this call"
+        conf_text = "The model is more certain than this asset's usual volatility would suggest"
     elif conf == "Medium":
-        conf_text = "The model shows moderate uncertainty"
+        conf_text = "The model's uncertainty is in line with this asset's usual volatility"
     else:
-        conf_text = "The model is quite uncertain here -- the range is wide"
+        conf_text = "The model is less certain than usual for this asset -- the range is wide"
 
+    ratio = result.get("range_vs_history")
+    ratio_text = f" ({ratio:.2f}x its typical range for this horizon)" if ratio is not None and np.isfinite(ratio) else ""
+
+    window = result.get("momentum_window", "recent candles")
     if abs(momentum) > 3:
         if momentum > 0:
-            mom_text = f" Recent momentum has been strong (+{momentum:.1f}% in the last session)."
+            mom_text = f" Recent momentum has been strong ({momentum:+.1f}% over the last {window})."
         else:
-            mom_text = f" Recent momentum has been negative ({momentum:.1f}% in the last session)."
+            mom_text = f" Recent momentum has been negative ({momentum:+.1f}% over the last {window})."
     else:
         mom_text = ""
 
-    return f"<b>{name}</b> {trend} over the next {result['horizon']}. {conf_text}, with a 90% range spanning {band:.1f}% of the current price.{mom_text}"
+    return f"<b>{name}</b> {trend} over the next {result['horizon']}. {conf_text}, with a 90% range spanning {band:.1f}% of the current price{ratio_text}.{mom_text}"
 
 
 def generate_market_overview(results):
@@ -614,7 +751,25 @@ def generate_market_overview(results):
     return overview
 
 
-def build_newsletter(results, config):
+def build_run_notes(failed=None, closed=None):
+    """HTML block listing tickers left out of this report and why."""
+    parts = []
+    if closed:
+        names = ", ".join(html_lib.escape(friendly(t)) for t in closed)
+        parts.append(f"<b>Market closed today</b> (no new daily candle, not re-forecast): {names}.")
+    if failed:
+        names = ", ".join(html_lib.escape(friendly(t)) for t in failed)
+        parts.append(f"<b>Could not be forecast</b> (data or model error, see the run log): {names}.")
+    if not parts:
+        return ""
+    body = "<br>".join(parts)
+    return f"""
+            <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:12px;padding:14px 20px;margin:16px 0;color:#92400e;font-size:13px;line-height:1.6">
+                {body}
+            </div>"""
+
+
+def build_newsletter(results, config, failed=None, closed=None):
     """Build a newsletter-style HTML email."""
     now = report_now()
     date_str = now.strftime("%A, %B %d, %Y")
@@ -658,10 +813,8 @@ def build_newsletter(results, config):
         bg, fg = colors.get(direction, ("#f3f4f6", "#6b7280"))
         return f'<span style="background:{bg};color:{fg};padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600">{direction}</span>'
 
-    def pct_color(pct):
-        if pct > 0.3: return "#16a34a"
-        if pct < -0.3: return "#dc2626"
-        return "#6b7280"
+    def pct_color(direction):
+        return {"Bullish": "#16a34a", "Bearish": "#dc2626"}.get(direction, "#6b7280")
 
     def build_section(items, title, icon_color):
         if not items:
@@ -678,13 +831,14 @@ def build_newsletter(results, config):
                 <td style="padding:14px 16px">
                     <div style="font-weight:700;color:#1e293b;font-size:15px">{r['name']}</div>
                     <div style="color:#94a3b8;font-size:12px;margin-top:2px">{r['ticker']}</div>
+                    <div style="color:#cbd5e1;font-size:11px;margin-top:2px">data to {r.get('data_as_of', 'n/a')}</div>
                 </td>
                 <td style="padding:14px 16px;text-align:right">
                     <div style="font-weight:600;color:#1e293b">{format_price(r['current_price'])}</div>
                     <div style="color:#64748b;font-size:11px;margin-top:2px">{format_euro(current_eur)}</div>
                 </td>
                 <td style="padding:14px 16px;text-align:right">
-                    <div style="font-weight:600;color:{pct_color(r['pct_change'])}">{r['pct_change']:+.2f}%</div>
+                    <div style="font-weight:600;color:{pct_color(r['direction'])}">{r['pct_change']:+.2f}%</div>
                     <div style="color:#64748b;font-size:11px">{format_price(r['median_end'])} / {format_euro(median_eur)}</div>
                 </td>
                 <td style="padding:14px 16px;text-align:center">
@@ -766,11 +920,14 @@ def build_newsletter(results, config):
             <!-- Chart access -->
             {charts_access}
 
+            <!-- Tickers left out of this run -->
+            {build_run_notes(failed, closed)}
+
             <!-- Sections -->
-            {build_section(crypto, "Crypto -- Next 24 Hours", "#f59e0b")}
+            {build_section(crypto, f"Crypto -- Next {config['forecast']['pred_len_hourly']} Hours", "#f59e0b")}
             {build_section(stocks, f"Equities -- Next {config['forecast']['pred_len_stock']} Trading Days", "#3b82f6")}
             {build_section(commodities, f"Commodities -- Next {config['forecast']['pred_len_commodity']} Trading Days", "#a855f7")}
-            {build_section(forex, "Forex -- Next 24 Hours", "#14b8a6")}
+            {build_section(forex, f"Forex -- Next {config['forecast']['pred_len_hourly']} Hours", "#14b8a6")}
 
             <!-- How to read -->
             <div style="margin-top:32px;background:#f8fafc;border-radius:12px;padding:20px 24px;border:1px solid #e2e8f0">
@@ -779,7 +936,10 @@ def build_newsletter(results, config):
                     Each forecast is generated by running the Kronos-base model (102.3M parameters) {config['forecast']['paths']} separate times
                     to sample different possible futures. The <b>Forecast %</b> shows where the median path ends.
                     The <b>90% Range</b> shows the spread between the 5th and 95th percentile -- a wider range means
-                    more uncertainty. Charts are stored in <code>forecasts/charts/</code> and included in each cloud
+                    more uncertainty. Signals and confidence are judged against each asset's own volatility over
+                    the same horizon: a move counts as Bullish or Bearish only when it is large relative to the
+                    asset's typical move, and confidence compares the model's 90% range with the asset's typical
+                    90% range (below 1x = more certain than usual). Charts are stored in <code>forecasts/charts/</code> and included in each cloud
                     run's downloadable artifact. Charts use EUR for visual consistency; email tables retain both the
                     source USD values and their EUR conversion.
                 </div>
@@ -858,12 +1018,19 @@ def main():
     if "--all" in sys.argv or not categories:
         categories = set(config.get("tickers", {}).keys())
 
-    # Build ticker list
+    # Build ticker list. On Saturday/Sunday (New York time) daily-candle assets have
+    # no new session, so re-forecasting them would repeat Friday's numbers as if new.
+    include_closed = "--include-closed" in sys.argv
+    skip_daily = daily_markets_closed() and not include_closed
     tickers = []
-    for cat in categories:
+    closed = []
+    for cat in sorted(categories):
         for t in config.get("tickers", {}).get(cat, []):
             is_hourly = cat in ("crypto", "forex") or t.endswith("-USD") or t.endswith("=X")
             mode = "hourly" if is_hourly else "daily"
+            if mode == "daily" and skip_daily:
+                closed.append(t)
+                continue
             tickers.append((t, mode, cat))
 
     print(f"{'='*60}")
@@ -871,10 +1038,16 @@ def main():
     print(f"  Model: {config['model']['name']}")
     print(f"  Device: {'CUDA (GPU)' if torch.cuda.is_available() else 'CPU'}")
     print(f"  Tickers: {len(tickers)}")
+    if closed:
+        print(f"  Skipped (weekend, markets closed): {', '.join(closed)}  [use --include-closed to force]")
     print(f"  Paths per ticker: {config['forecast']['paths']}")
     print(f"  Email: {'Yes' if send_email_flag else 'No (use --email to send)'}")
     print(f"  Mode: {'Cloud' if cloud_mode else 'Local'}")
     print(f"{'='*60}\n")
+
+    if not tickers:
+        print("  Nothing to forecast (no active tickers for this selection today).")
+        return 0
 
     # Fetch a single FX snapshot for consistent charts and email values.
     print("[1/4] Fetching USD/EUR conversion...")
@@ -894,12 +1067,17 @@ def main():
     print(f"[3/4] Running forecasts for {len(tickers)} tickers...")
     results = []
     chart_paths = []
+    failed = []
     total = len(tickers)
 
     for i, (ticker, mode, category) in enumerate(tickers, 1):
         t0 = time.time()
         print(f"  [{i}/{total}] {friendly(ticker)} ({ticker}, {mode})...", end=" ", flush=True)
-        result, chart_path = run_forecast(ticker, mode, category, predictor, config, usd_to_eur)
+        try:
+            result, chart_path = run_forecast(ticker, mode, category, predictor, config, usd_to_eur)
+        except Exception as e:
+            print(f"\n  [ERROR] {ticker}: {e}")
+            result, chart_path = None, None
         elapsed = time.time() - t0
 
         if result:
@@ -907,10 +1085,13 @@ def main():
             chart_paths.append(chart_path)
             print(f"[{result['direction'].upper()}] {result['pct_change']:+.2f}% ({elapsed:.1f}s)")
         else:
+            failed.append(ticker)
             print(f"skipped ({elapsed:.1f}s)")
 
     # Summary
     print(f"\n[4/4] Summary: {len(results)}/{total} tickers forecasted successfully")
+    if failed:
+        print(f"  Failed: {', '.join(failed)}")
 
     bullish = [r for r in results if r["direction"] == "Bullish"]
     bearish = [r for r in results if r["direction"] == "Bearish"]
@@ -936,31 +1117,36 @@ def main():
         json.dump(results, f, indent=2)
     print(f"\n  Results saved to: {summary_path}")
 
+    exit_code = 0
+    if not results:
+        print("\n  [ERROR] No ticker could be forecast; nothing to report.")
+        exit_code = 1
+
     # Email
     if send_email_flag and results:
         print("\n  Building newsletter...")
         try:
-            email_config = get_email_config(config, cloud_mode)
-            html = build_newsletter(results, config)
+            html = build_newsletter(results, config, failed=failed, closed=closed)
 
-            # Also save newsletter locally
+            # Save the newsletter locally first, so it is in the artifact even if sending fails
             newsletter_path = output_dir / f"newsletter_{date_str}.html"
             with open(newsletter_path, "w", encoding="utf-8") as f:
                 f.write(html)
             print(f"  Newsletter saved to: {newsletter_path}")
 
+            email_config = get_email_config(config, cloud_mode)
             print("  Sending email...")
             send_email(html, email_config)
         except Exception as e:
-            print(f"  [ERROR] Failed to send email: {e}")
-            print("  Make sure forecast_config.json has the correct Gmail App Password.")
-    elif send_email_flag and not results:
-        print("\n  No results to email.")
+            print(f"  [ERROR] Failed to build or send email: {e}")
+            print("  Check KRONOS_EMAIL_SENDER / KRONOS_EMAIL_PASSWORD / KRONOS_EMAIL_RECIPIENT.")
+            exit_code = 1
 
     print(f"\n{'='*60}")
-    print("  DONE")
+    print("  DONE" if exit_code == 0 else "  FINISHED WITH ERRORS")
     print(f"{'='*60}")
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

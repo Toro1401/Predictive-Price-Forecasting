@@ -36,7 +36,10 @@ jobs:
           restore-keys: ${{ runner.os }}-hf-
 
       - name: Install dependencies
+        # The runner has no GPU: install the CPU-only PyTorch wheel first so pip
+        # does not download the multi-GB CUDA build on every run.
         run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
 
       - name: Run forecast and send newsletter

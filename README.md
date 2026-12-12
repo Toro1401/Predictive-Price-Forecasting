@@ -94,7 +94,7 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 
 # 4. Install dependencies
-pip install -r requirements.txt yfinance
+pip install -r requirements.txt
 # For GPU (NVIDIA):
 pip install torch --index-url https://download.pytorch.org/whl/cu128
 ```
@@ -111,24 +111,42 @@ python forecast_all.py --all            # All active tickers
 python forecast_all.py --crypto         # Just crypto
 python forecast_all.py --stocks         # Just stocks
 python forecast_all.py --all --email    # Run + send email newsletter
+python forecast_all.py --all --include-closed  # Also forecast stocks/gold on weekends
 ```
+
+On Saturday and Sunday (New York time) stocks and commodities have no new daily
+candle, so they are skipped and listed as "market closed" in the email; crypto
+still runs. US market holidays are not skipped, but every row in the email shows
+the date of its latest candle ("data to ...").
+
+`forecast_all.py` exits with a non-zero code when no ticker could be forecast or
+when a requested email could not be built or sent, so the GitHub Actions run is
+marked as failed and GitHub notifies you. Tickers that fail individually are
+listed in the email instead.
 
 ## Email Newsletter Setup (Gmail)
 
 1. Enable **2-Step Verification** on your Google account
 2. Go to [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)
 3. Generate an App Password (name it "Kronos")
-4. Edit `forecast_config.json`:
+4. Set it as environment variables rather than in `forecast_config.json`, which
+   is tracked by git. Non-empty `KRONOS_EMAIL_*` variables override the JSON file.
 
-```json
-{
-  "email": {
-    "sender": "your.email@gmail.com",
-    "password": "your_app_password_here",
-    "recipient": "your.email@gmail.com"
-  }
-}
+```powershell
+# Windows PowerShell (current session)
+$env:KRONOS_EMAIL_SENDER = "your.email@gmail.com"
+$env:KRONOS_EMAIL_PASSWORD = "your_app_password"
+$env:KRONOS_EMAIL_RECIPIENT = "your.email@gmail.com"
 ```
+
+```bash
+# macOS/Linux
+export KRONOS_EMAIL_SENDER="your.email@gmail.com"
+export KRONOS_EMAIL_PASSWORD="your_app_password"
+export KRONOS_EMAIL_RECIPIENT="your.email@gmail.com"
+```
+
+The run refuses to send while the password is still the placeholder.
 
 ## Cloud Deployment (GitHub Actions)
 
@@ -185,7 +203,25 @@ All categories in this section contain stocks only and remain inactive until exp
 | `pred_len`  | 24h crypto / 5d stocks / 20d commodities | Shorter = more reliable; band widens fast |
 | `T`         | 1.0     | Lower = tighter, more conservative paths         |
 | `top_p`     | 0.9     | Lower = less diverse sampling                    |
+| `batch_size`| 20      | Paths sampled per model call; lower it if you run out of memory |
+| `seed`      | 42      | Same data + same seed = same paths; `null` for fresh randomness |
+| `signal_threshold_sigma` | 0.25 | Median move needed for Bullish/Bearish, in typical moves for the horizon (min 0.3%) |
+| `confidence_ratio_high` / `_medium` | 0.75 / 1.25 | Model 90% range ÷ typical 90% range below which confidence is High / Medium |
 | Model       | base    | `Kronos-mini` for speed, `Kronos-base` for accuracy |
+
+### How signals are classified
+
+A "typical move" is the asset's own volatility over the forecast horizon:
+the standard deviation of log returns in the lookback window × √(horizon).
+This makes 24 hours of Bitcoin, 5 days of Apple and 20 days of gold comparable.
+
+- **Direction**: Bullish or Bearish when the median forecast moves more than
+  `signal_threshold_sigma` typical moves (never less than 0.3%), otherwise Neutral.
+- **Confidence**: the model's 90% range compared with the asset's typical 90% range
+  (2 × 1.645 typical moves). Below 0.75× is High, below 1.25× is Medium, otherwise Low.
+
+These thresholds are starting points. Compare a few weeks of forecasts with actual
+prices before relying on them.
 
 ## Project Structure
 

@@ -18,7 +18,12 @@
     "pred_len_stock": 5,
     "pred_len_commodity": 20,
     "temperature": 1.0,
-    "top_p": 0.9
+    "top_p": 0.9,
+    "batch_size": 20,
+    "seed": 42,
+    "signal_threshold_sigma": 0.25,
+    "confidence_ratio_high": 0.75,
+    "confidence_ratio_medium": 1.25
   },
   "currency": {
     "fx_ticker": "EURUSD=X",
